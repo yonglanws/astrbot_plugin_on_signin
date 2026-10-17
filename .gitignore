@@ -211,3 +211,15 @@ data/signin.db
 data/signin_data.json
 data/signin_data.json.bak
 data/config.json
+
+# OurNotes runtime artifacts (not tracked; data/ournotes_data.json IS tracked as offline fallback)
+out/
+*.db
+*.db-wal
+*.db-shm
+signin.db
+signin_data.json
+signin_data.json.bak
+config.json
+cache/
+masterdata/
