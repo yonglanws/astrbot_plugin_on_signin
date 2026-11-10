@@ -1169,7 +1169,7 @@ if sticker_manifest_path.exists():
         h2 = _re2.search(r"height:\s*([\d.]+)%", rule2)
         b2 = _re2.search(r"bottom:\s*(-?[\d.]+)%", rule2)
         check("character height stays enlarged (142%)", h2 and float(h2.group(1)) == 142.0, rule2.strip()[:160])
-        check("character shifted down (bottom <= -22%)", b2 and float(b2.group(1)) <= -22.0, rule2.strip()[:160])
+        check("character shifted down (bottom <= -28%)", b2 and float(b2.group(1)) <= -28.0, rule2.strip()[:160])
 
     # 贴纸略微缩小
     m3 = _re2.search(r"\.fortune-icon img \{(.*?)\}", src_main, _re2.S)

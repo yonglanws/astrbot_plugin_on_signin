@@ -291,7 +291,7 @@ TMPL = """
         .character-layer img {
             position: absolute;
             right: -14%;
-            bottom: -22%;
+            bottom: -34%;
             height: 142%;
             width: auto;
             max-width: 108%;
