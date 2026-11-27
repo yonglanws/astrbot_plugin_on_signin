@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 from collections import OrderedDict
 import os
@@ -1024,6 +1026,7 @@ class MyPlugin(Star):
             if self._stop_event.is_set():
                 return
             await asyncio.to_thread(self.db.maybe_cleanup, self.history_keep_days)
+            await asyncio.to_thread(self._maybe_cleanup_disk_cache, True)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1142,6 +1145,52 @@ class MyPlugin(Star):
                 pass
         return encoded
 
+    async def _get_base64_font_async(self) -> str:
+        """异步按需加载字体 base64，避免 10MB 字体读盘阻塞事件循环。"""
+        lock = getattr(self, "_font_cache_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._font_cache_lock = lock
+        now = time.monotonic()
+        with lock:
+            cached = getattr(self, "_font_b64_cache", "")
+            if cached and now < getattr(self, "_font_cache_expire_at", 0.0):
+                return cached
+        font_path = getattr(self, "_font_path", None)
+        if font_path is None:
+            plugin_dir = getattr(self, "plugin_dir", None)
+            font_path = (plugin_dir / "MiSans-Medium.ttf") if plugin_dir else None
+        if not font_path or not font_path.exists():
+            return ""
+        try:
+            raw_bytes = await asyncio.to_thread(font_path.read_bytes)
+            encoded = await asyncio.to_thread(
+                lambda data: base64.b64encode(data).decode("utf-8"), raw_bytes
+            )
+        except OSError as e:
+            logger.warning(f"⚠️ 读取 MiSans-Medium.ttf 失败: {e}")
+            return ""
+        ttl = float(getattr(self, "_font_cache_ttl", 60.0))
+        expire_at = time.monotonic() + ttl
+        with lock:
+            self._font_b64_cache = encoded
+            self._font_cache_expire_at = expire_at
+            handle = getattr(self, "_font_evict_handle", None)
+            if handle is not None:
+                try:
+                    handle.cancel()
+                except Exception:
+                    pass
+                self._font_evict_handle = None
+            try:
+                loop = asyncio.get_running_loop()
+                self._font_evict_handle = loop.call_later(
+                    ttl + 0.5, self._evict_expired_font_cache
+                )
+            except RuntimeError:
+                pass
+        return encoded
+
     @property
     def base64_font(self) -> str:
         return self._get_base64_font()
@@ -1227,8 +1276,10 @@ class MyPlugin(Star):
     def _save_sync_state(self):
         try:
             self.master_dir.mkdir(parents=True, exist_ok=True)
-            with open(self.master_dir / "sync_state.json", 'w', encoding='utf-8') as f:
-                json.dump({'last_sync': self._sync_state.get('last_sync')}, f)
+            self._atomic_write(
+                self.master_dir / "sync_state.json",
+                json.dumps({'last_sync': self._sync_state.get('last_sync')}, ensure_ascii=False),
+            )
         except Exception as e:
             logger.warning(f"⚠️ 保存同步状态失败: {e}")
 
@@ -1248,15 +1299,19 @@ class MyPlugin(Star):
 
     @staticmethod
     def _atomic_write(path, text: str):
-        """先写临时文件再原子替换，避免中途失败留下半个文件"""
-        tmp = Path(f"{path}.tmp")
+        """先写同目录临时文件 + flush + fsync 再原子替换，避免中途失败留下半个文件"""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             with open(tmp, 'w', encoding='utf-8') as f:
                 f.write(text)
-            tmp.replace(path)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
         except Exception:
             try:
-                tmp.unlink()
+                tmp.unlink(missing_ok=True)
             except Exception:
                 pass
             raise
@@ -1549,11 +1604,80 @@ class MyPlugin(Star):
         Image.open() 只读文件头，半张图会被当成合法图；load() 才会真正解像素。
         """
         try:
-            img = Image.open(io.BytesIO(data))
-            img.load()
+            with Image.open(io.BytesIO(data)) as img:
+                img.load()
             return True
         except Exception:
             return False
+
+    # 磁盘缓存有界 LRU + TTL 上限（涵盖 cache/*.bin 与 cache/encoded/*.txt）
+    DISK_CACHE_MAX_BYTES = 128 * 1024 * 1024   # 128 MiB
+    DISK_CACHE_TTL_SECONDS = 30 * 86400        # 30 天
+    DISK_CACHE_CLEANUP_INTERVAL = 600.0        # 最多每 10 分钟扫描一次
+
+    def _cleanup_disk_cache(
+        self,
+        max_bytes: int | None = None,
+        ttl_seconds: float | None = None,
+    ) -> int:
+        """按 TTL 与总字节上限（LRU）清理 cache_dir，返回删除文件数。"""
+        cache_dir = getattr(self, "cache_dir", None)
+        if not cache_dir or not Path(cache_dir).exists():
+            return 0
+        limit_bytes = self.DISK_CACHE_MAX_BYTES if max_bytes is None else int(max_bytes)
+        ttl = self.DISK_CACHE_TTL_SECONDS if ttl_seconds is None else float(ttl_seconds)
+        now = time.time()
+        removed = 0
+        survivors: list[tuple[float, int, Path]] = []
+        total_bytes = 0
+
+        for sub in (Path(cache_dir), Path(cache_dir) / "encoded"):
+            if not sub.exists():
+                continue
+            try:
+                entries = list(sub.iterdir())
+            except OSError:
+                continue
+            for p in entries:
+                try:
+                    if not p.is_file() or p.suffix == ".tmp":
+                        continue
+                    st = p.stat()
+                    if ttl > 0 and (now - st.st_mtime) > ttl:
+                        p.unlink(missing_ok=True)
+                        removed += 1
+                    else:
+                        survivors.append((st.st_mtime, st.st_size, p))
+                        total_bytes += st.st_size
+                except OSError:
+                    continue
+
+        if limit_bytes > 0 and total_bytes > limit_bytes:
+            survivors.sort(key=lambda item: item[0])
+            for _, size, p in survivors:
+                if total_bytes <= limit_bytes:
+                    break
+                try:
+                    p.unlink(missing_ok=True)
+                    total_bytes -= size
+                    removed += 1
+                except OSError:
+                    continue
+        return removed
+
+    def _maybe_cleanup_disk_cache(self, force: bool = False) -> int:
+        """节流触发磁盘缓存清理（同步，仅在工作线程调用）。"""
+        lock = getattr(self, "_disk_cache_cleanup_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._disk_cache_cleanup_lock = lock
+        now = time.monotonic()
+        with lock:
+            last = float(getattr(self, "_last_disk_cache_cleanup", 0.0) or 0.0)
+            if not force and (now - last) < self.DISK_CACHE_CLEANUP_INTERVAL:
+                return 0
+            self._last_disk_cache_cleanup = now
+        return self._cleanup_disk_cache()
 
     # 源健康度跟踪：Cloudflare 限流时会直接重置连接，一次失败不代表资源不存在。
     # 记录"最近一次失败时间 + 连续失败次数"，用于把可疑源排到后面。
@@ -1607,27 +1731,36 @@ class MyPlugin(Star):
 
         local_names 是预置资源名（不带扩展名），会依次在
         plugin_data/assets/（运行时下载落地的位置）和插件自带 data/assets/ 里找。
-        服务器到 CDN 的 TLS 握手和读操作经常超时（实测一张曲绘 6~200s，
-        并发竞速仍有约三分之一概率全部失败），所以本地有图就绝不联网。
+        本地预置资源直接读取返回，不再重复拷贝到 cache/*.bin。
 
-        target_subdir 非空时，下载成功的图片会额外落一份到
-        plugin_data/assets/<subdir>/ 下，下次同步检测到它存在就不再重下。
+        target_subdir 非空时，下载成功的图片会落到 plugin_data/assets/<subdir>/ 下，
+        落盘成功后不再重复写 cache/*.bin，避免同一张图占双份磁盘空间。
 
         注意：这是同步阻塞调用，只允许在 executor 线程里执行（见 _fetch_image_async），
         不能在事件循环线程里直接调用。
         """
+        # 1. 预置/持久化资源优先：本地有就直接返回，绝不重复拷贝到 cache/*.bin
+        for name in (local_names or ()):
+            data = self._read_local_asset(name, verify_decode=False)
+            if data:
+                return data
+
+        # 2. 命中磁盘缓存（写入前已做完整 _decodes 校验，命中只需轻量魔数校验）
         cache_path = self.cache_dir / f"{cache_key}.bin"
         try:
             if cache_path.exists():
-                age = datetime.now() - datetime.fromtimestamp(cache_path.stat().st_mtime)
-                if age < timedelta(hours=ttl_hours):
+                st = cache_path.stat()
+                age_sec = time.time() - st.st_mtime
+                if age_sec < ttl_hours * 3600:
                     cached = cache_path.read_bytes()
-                    # 上一次可能存进去了半张图（连接读到一半断掉）。魔数只查文件头，
-                    # 半张图的头是完整的，必须再让 Pillow 真正解码一遍；
-                    # 不合格就删掉重新下载，否则这个 key 会一直返回坏图。
-                    if self._looks_like_image(cached) and self._decodes(cached):
+                    if self._looks_like_image(cached):
+                        if age_sec > 3600:
+                            try:
+                                os.utime(cache_path, None)
+                            except OSError:
+                                pass
                         return cached
-                    logger.warning(f"🧹 缓存图片损坏，重新下载 {cache_key}（{len(cached)} 字节）")
+                    logger.warning(f"🧹 缓存图片无效，重新下载 {cache_key}（{len(cached)} 字节）")
                     try:
                         cache_path.unlink()
                     except Exception:
@@ -1635,37 +1768,19 @@ class MyPlugin(Star):
         except Exception:
             pass
 
-        # 预置资源优先：本地有就绝不联网，这是"一定能拿到图"的保证。
-        for name in (local_names or ()):
-            data = self._read_local_asset(name)
-            if data:
-                try:
-                    self.cache_dir.mkdir(parents=True, exist_ok=True)
-                    tmp = cache_path.with_suffix('.tmp')
-                    tmp.write_bytes(data)
-                    tmp.replace(cache_path)
-                except Exception:
-                    pass
-                return data
-
-        # 主源 + 备选源依次尝试；每个源最多 2 次（退避 0.4s/0.9s 避开限流窗口）
-        # 源级冷却：某个源刚连续失败过（Cloudflare 限流会重置连接），
-        # 就把它排到最后，让健康的源先上，避免每张图都先在坏源上耗掉两轮超时。
+        # 3. 主源 + 备选源依次尝试；每个源最多 2 次（退避 0.4s/0.9s 避开限流窗口）
         candidates = [(url, 2)] + [(u, 2) for u in (fallback_urls or [])]
         ordered = self._order_sources(candidates)
         last_err = None
         data = None
         for candidate_url, attempts in ordered:
             for attempt in range(attempts):
-                # 每次尝试都从零开始；任何异常分支也必须把 data 清回 None，
-                # 否则校验不过的半张图会被外层 `if data:` 当成成功交出去。
                 data = None
                 try:
                     req = urllib.request.Request(candidate_url, headers=self.ASSET_HEADERS)
                     with urllib.request.urlopen(req, timeout=self.download_timeout) as resp:
                         data = resp.read()
-                    # 读到一半断流时 read() 也可能不报错，只返回截断的数据。
-                    # 魔数查头、Pillow 查像素，两头都过才认；否则继续重试/换源。
+                    # 下载落盘前做魔数 + Pillow 全像素校验，防止半张图污染本地资产或缓存
                     if not self._looks_like_image(data):
                         raise OSError(f"响应不是有效图片（{len(data or b'')} 字节）")
                     if not self._decodes(data):
@@ -1673,11 +1788,10 @@ class MyPlugin(Star):
                     self._note_source_result(candidate_url, True)
                     break
                 except urllib.error.HTTPError as e:
-                    # 404/403 说明这个源没有这张图，换源比重试有用
                     last_err = e
-                    data = None            # 半张图不能留在手里，否则外层 if data 会当成成功
+                    data = None
                     if e.code in (404, 403, 410):
-                        self._note_source_result(candidate_url, True)   # 源是好的，只是没这张图
+                        self._note_source_result(candidate_url, True)
                         break
                     self._note_source_result(candidate_url, False)
                     if attempt == attempts - 1:
@@ -1685,7 +1799,7 @@ class MyPlugin(Star):
                     time.sleep(0.4 * (attempt + 1) ** 2)
                 except Exception as e:
                     last_err = e
-                    data = None            # 同上：校验不过就必须丢掉，绝不能落盘
+                    data = None
                     self._note_source_result(candidate_url, False)
                     if attempt == attempts - 1:
                         break
@@ -1696,34 +1810,31 @@ class MyPlugin(Star):
         if not data:
             raise last_err if last_err else RuntimeError("download failed")
 
-        # 按实际格式落一份到持久化目录，下次同步检测到文件存在就跳过下载
+        # 若已成功落盘到 plugin_data/assets/<subdir>/，跳过重复写 cache/*.bin
+        stored_local = False
         if target_subdir:
-            self._store_local_asset(target_subdir, cache_key, data)
+            stored_local = self._store_local_asset(target_subdir, cache_key, data)
 
-        try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp = cache_path.with_suffix('.tmp')
-            tmp.write_bytes(data)
-            tmp.replace(cache_path)
-        except Exception as e:
-            logger.warning(f"⚠️ 写入图片缓存失败 {cache_key}: {e}")
+        if not stored_local:
+            try:
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                tmp.write_bytes(data)
+                os.replace(tmp, cache_path)
+                self._maybe_cleanup_disk_cache(force=False)
+            except Exception as e:
+                logger.warning(f"⚠️ 写入图片缓存失败 {cache_key}: {e}")
         return data
 
-    def _store_local_asset(self, subdir: str, key: str, data: bytes):
-        """把下载到的图写进 plugin_data/assets/<subdir>/
-
-        key 用 cache_key（card_30_member_character / jkt_jkt_001_100001）。
-        落地的文件名必须和 _card_local_names / _jacket_local_names 产生的一致，
-        否则下次同步检测不到，会反复重下。
-        """
+    def _store_local_asset(self, subdir: str, key: str, data: bytes) -> bool:
+        """把下载到的图写进 plugin_data/assets/<subdir>/，成功返回 True。"""
         try:
             assets_dir = getattr(self, 'assets_dir', None)
             if assets_dir is None:
-                return
+                return False
             ext = self._ext_for(data)
             if ext == "bin":
-                return
-            # cache_key -> 本地文件名（与 local_names 保持一致的来源）
+                return False
             stem = key
             for prefix in ("card_", "jkt_"):
                 if stem.startswith(prefix):
@@ -1731,11 +1842,13 @@ class MyPlugin(Star):
                     break
             dest = assets_dir / subdir / f"{stem}.{ext}"
             dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_suffix('.tmp')
+            tmp = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             tmp.write_bytes(data)
-            tmp.replace(dest)
+            os.replace(tmp, dest)
+            return True
         except Exception as e:
             logger.warning(f"⚠️ 写入预置资源失败 {key}: {e}")
+            return False
 
     @staticmethod
     def _ext_for(data: bytes) -> str:
@@ -1748,12 +1861,7 @@ class MyPlugin(Star):
         return "bin"
 
     def _find_local_asset(self, name: str) -> str:
-        """返回本地已存在的预置资源路径（持久化目录优先，其次插件自带），没有则返回 ''
-
-        判定标准必须和 _read_local_asset 一致：只查文件大小会把一个 >1KB 的截断图
-        当成"已有"，于是补下载跳过它，而真正读取时又解不开，图层只能去云端兜底。
-        这里直接读出来解一遍，解不开就当没有，让同步去补。
-        """
+        """返回本地已存在的预置资源路径（持久化目录优先，其次插件自带），没有则返回 ''"""
         bases = []
         assets_dir = getattr(self, 'assets_dir', None)
         if assets_dir:
@@ -1769,14 +1877,13 @@ class MyPlugin(Star):
                         continue
                 except Exception:
                     continue
-                if self._read_local_asset(f"{name}.{ext}"):
+                if self._read_local_asset(f"{name}.{ext}", verify_decode=True):
                     return str(path)
         return ""
 
     async def _fetch_image_async(self, url: str, cache_key: str, ttl_hours: int = 168,
                                  fallback_urls=(), local_names=(), target_subdir=None):
         """在 executor 里执行下载，避免阻塞事件循环（否则整个机器人会被卡住）"""
-        import asyncio
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self._get_executor(), self._fetch_image, url, cache_key, ttl_hours,
@@ -1789,28 +1896,17 @@ class MyPlugin(Star):
         return urls[0], urls[1:]
 
     def _card_local_names(self, asset_id: int, kind: str):
-        """预置立绘/背景在 data/assets/cards/ 下的候选文件名（不含扩展名）
-
-        两种源的扩展名不同（haneoka 是 png，bdon 是 webp），所以把两种都列出来，
-        由 _read_local_asset 挑第一个真实存在的。
-        """
+        """预置立绘/背景在 data/assets/cards/ 下的候选文件名（不含扩展名）"""
         return [f"cards/{asset_id}_{kind}"]
 
-    def _read_local_asset(self, name: str) -> bytes:
+    def _read_local_asset(self, name: str, verify_decode: bool = False) -> bytes:
         """读本地预置图片，读不到返回 b''
 
-        查找顺序：plugin_data/assets/（首次运行自动下载落地的位置）优先，
-        插件自带 data/assets/ 兜底。两者都没有才走云端。
-
-        截断的文件也能通过魔数检查（PNG 头是完整的），所以必须让 Pillow 真正
-        解码一遍；只查头会把半张图当成好图返回，图层照样空白。
-
-        name 可以带扩展名（"cards/30_member_character.png"），也可以不带
-        （"cards/30_member_character"），后者会依次试常见图片扩展名。
+        热路径默认只做魔数校验（下载落盘前已完成 Pillow 全像素校验），
+        避免每次读取都额外做一次完整像素解码；同步补图时可显式传入 verify_decode=True。
         """
         if not name:
             return b""
-        # 两个目录都可能没初始化（例如只构造了部分属性的测试实例），逐个兜着
         bases = []
         assets_dir = getattr(self, 'assets_dir', None)
         if assets_dir is not None:
@@ -1835,7 +1931,7 @@ class MyPlugin(Star):
                 if not self._looks_like_image(data):
                     logger.warning(f"🧹 预置图片不是有效图片，已忽略 {path.name}")
                     continue
-                if not self._decodes(data):
+                if verify_decode and not self._decodes(data):
                     logger.warning(f"🧹 预置图片已截断，已忽略 {path.name}")
                     continue
                 return data
@@ -1864,40 +1960,43 @@ class MyPlugin(Star):
 
     def _image_to_base64(self, img_data: bytes, max_size: int = 800, quality: int = 75,
                          fmt: str = "WEBP", cache_key: str = None) -> str:
-        """将图片数据压缩后转为 base64 data URI
-
-        传入 cache_key 时会把编码结果落到磁盘，下次同一张图直接读字符串，
-        省掉一次解码 + 重编码（约 0.3s/张）。
-
-        解码失败（多半是下载只拿到半张图）时直接抛异常，绝不做"用原始数据兜底"：
-        坏图一旦写进 encoded 缓存就会长期生效，图层会一直空着。
-        """
+        """将图片数据压缩后转为 base64 data URI"""
         if cache_key:
             cached = self._read_encoded_cache(cache_key)
             if cached:
                 return cached
 
-        # load() 会让 Pillow 真正解码全部像素；截断的图在这一步就会报错。
-        # 只调 Image.open 不 load 的话，截断图会被当成合法图继续往下走。
-        img = Image.open(io.BytesIO(img_data))
-        img.load()
-        w, h = img.size
-        if max(w, h) > max_size:
-            ratio = max_size / max(w, h)
-            new_w, new_h = max(1, int(w * ratio)), max(1, int(h * ratio))
-            img = img.resize((new_w, new_h), Image.LANCZOS)
-        if fmt == "WEBP":
-            mime, save_fmt = "image/webp", "WEBP"
-        else:
-            mime, save_fmt = "image/jpeg", "JPEG"
-        if save_fmt == "JPEG" and img.mode in ("RGBA", "LA", "P"):
-            img = img.convert("RGB")
-        buf = io.BytesIO()
-        # optimize=True 在多字节图片上收益有限但耗时明显，这里按体积取舍
-        img.save(buf, format=save_fmt, quality=quality)
-        encoded = buf.getvalue()
+        with Image.open(io.BytesIO(img_data)) as raw_img:
+            raw_img.load()
+            img = raw_img
+            owned: list[Image.Image] = []
+            try:
+                w, h = img.size
+                if max(w, h) > max_size:
+                    ratio = max_size / max(w, h)
+                    new_w, new_h = max(1, int(w * ratio)), max(1, int(h * ratio))
+                    img = img.resize((new_w, new_h), Image.LANCZOS)
+                    owned.append(img)
+                if fmt == "WEBP":
+                    mime, save_fmt = "image/webp", "WEBP"
+                else:
+                    mime, save_fmt = "image/jpeg", "JPEG"
+                if save_fmt == "JPEG" and img.mode in ("RGBA", "LA", "P"):
+                    img = img.convert("RGB")
+                    owned.append(img)
+                buf = io.BytesIO()
+                img.save(buf, format=save_fmt, quality=quality)
+                encoded = buf.getvalue()
+            finally:
+                for extra in owned:
+                    try:
+                        extra.close()
+                    except Exception:
+                        pass
+
         # 再解码一次确认输出完整，防止 Pillow 对某些截断图静默产出半张
-        Image.open(io.BytesIO(encoded)).load()
+        with Image.open(io.BytesIO(encoded)) as verify_img:
+            verify_img.load()
         result = f"data:{mime};base64,{base64.b64encode(encoded).decode('utf-8')}"
 
         if cache_key and result:
@@ -1905,15 +2004,17 @@ class MyPlugin(Star):
         return result
 
     def _read_encoded_cache(self, cache_key: str) -> str:
-        """读已编码好的 data URI（存在缓存目录，与原始图片分开存放）
-
-        读到的内容也必须是完整 data URI，否则视为无效，让调用方重新下载。
-        """
+        """读已编码好的 data URI（存在缓存目录，与原始图片分开存放）"""
         try:
             path = self.cache_dir / "encoded" / f"{cache_key}.txt"
             if path.exists():
                 value = path.read_text(encoding='utf-8')
                 if value.startswith("data:image/") and ";base64," in value:
+                    try:
+                        if time.time() - path.stat().st_mtime > 3600:
+                            os.utime(path, None)
+                    except OSError:
+                        pass
                     return value
                 logger.warning(f"🧹 编码缓存无效，重新下载 {cache_key}")
         except Exception:
@@ -1924,27 +2025,18 @@ class MyPlugin(Star):
         try:
             d = self.cache_dir / "encoded"
             d.mkdir(parents=True, exist_ok=True)
-            tmp = d / f"{cache_key}.tmp"
+            tmp = d / f".{cache_key}.{os.getpid()}.{threading.get_ident()}.tmp"
             tmp.write_text(value, encoding='utf-8')
-            tmp.replace(d / f"{cache_key}.txt")
+            os.replace(tmp, d / f"{cache_key}.txt")
+            self._maybe_cleanup_disk_cache(force=False)
         except Exception:
             pass
 
     async def _get_card_images(self, asset_id: int):
-        """下载指定卡面的立绘与背景（带本地缓存），返回 base64 data URI
-
-        立绘与背景并行下载；单个失败只让对应图层留空，不影响其余部分渲染。
-        整体加一层时间上限，避免 CDN 抽风时把签到流程拖住。
-
-        超时那一刻已经拿到的图层会被保留：一张卡只有一半预置时，
-        不该让缺的那半边把已经到手的预置图也一起拖没。
-        """
-        import asyncio
-
+        """下载指定卡面的立绘与背景（带本地缓存），返回 base64 data URI"""
         async def _one(kind: str, max_size: int, quality: int):
             key = f"card_{asset_id}_{kind}_e{max_size}q{quality}"
-            # 已编码过就直接返回，连下载都省掉
-            cached = self._read_encoded_cache(key)
+            cached = await asyncio.to_thread(self._read_encoded_cache, key)
             if cached:
                 return cached
             try:
@@ -1953,14 +2045,13 @@ class MyPlugin(Star):
                     url, f"card_{asset_id}_{kind}", fallback_urls=fallbacks,
                     local_names=self._card_local_names(asset_id, kind),
                     target_subdir="cards")
-                return self._image_to_base64(data, max_size=max_size, quality=quality,
-                                             fmt="WEBP", cache_key=key)
+                return await asyncio.to_thread(
+                    self._image_to_base64, data, max_size, quality, "WEBP", key
+                )
             except Exception as e:
                 logger.warning(f"⚠️ 下载{kind}失败 card={asset_id}: {e}")
                 return ""
 
-        # 单张已有 download_timeout，这里再给整体一个略宽的上限兜底。
-        # 4 张图 2 并发，每张最多 2 个源 x 2 次尝试：预算 = 超时 * 4 * 2 轮 + 余量
         budget = self.download_timeout * 8 + 10
         tasks = [
             asyncio.ensure_future(_one("member_character", 1440, 80)),
@@ -1970,7 +2061,6 @@ class MyPlugin(Star):
             return await asyncio.wait_for(asyncio.gather(*tasks), timeout=budget)
         except asyncio.TimeoutError:
             logger.warning(f"⚠️ 卡面 {asset_id} 下载超时（{budget:.0f}s），本次跳过未完成的图层")
-            # gather 被取消时已完成的任务仍有结果，取出来免得白跑一趟
             results = []
             for t in tasks:
                 if t.done() and not t.cancelled() and t.exception() is None:
@@ -1980,16 +2070,10 @@ class MyPlugin(Star):
             return tuple(results)
 
     async def prefetch_signin_assets(self, asset_id: int, jackets):
-        """一次性并发拉取签到需要的全部图片：立绘 + 背景 + 两首歌曲封面
-
-        分开串行请求会各自付一次 TLS 握手；合成一批并发能把 4 张图的
-        总耗时从约 1.0s 压到约 0.45s。每张图自带备选源，单个源抽风时不影响其他图。
-        """
-        import asyncio
-
+        """一次性并发拉取签到需要的全部图片：立绘 + 背景 + 两首歌曲封面"""
         async def _card(kind: str):
             key = f"card_{asset_id}_{kind}_e1440q80"
-            cached = self._read_encoded_cache(key)
+            cached = await asyncio.to_thread(self._read_encoded_cache, key)
             if cached:
                 return cached
             try:
@@ -1998,8 +2082,9 @@ class MyPlugin(Star):
                     url, f"card_{asset_id}_{kind}", fallback_urls=fallbacks,
                     local_names=self._card_local_names(asset_id, kind),
                     target_subdir="cards")
-                return self._image_to_base64(data, max_size=1440, quality=80,
-                                             fmt="WEBP", cache_key=key)
+                return await asyncio.to_thread(
+                    self._image_to_base64, data, 1440, 80, "WEBP", key
+                )
             except Exception as e:
                 logger.warning(f"⚠️ 下载{kind}失败 card={asset_id}: {e}")
                 return ""
@@ -2008,7 +2093,7 @@ class MyPlugin(Star):
             if not jacket:
                 return ""
             key = f"jkt_{jacket}_e200q60"
-            cached = self._read_encoded_cache(key)
+            cached = await asyncio.to_thread(self._read_encoded_cache, key)
             if cached:
                 return cached
             try:
@@ -2017,8 +2102,9 @@ class MyPlugin(Star):
                     url, f"jkt_{jacket}", fallback_urls=fallbacks,
                     local_names=self._jacket_local_names(jacket),
                     target_subdir="jackets")
-                return self._image_to_base64(data, max_size=200, quality=60,
-                                             fmt="WEBP", cache_key=key)
+                return await asyncio.to_thread(
+                    self._image_to_base64, data, 200, 60, "WEBP", key
+                )
             except Exception as e:
                 logger.warning(f"⚠️ 下载歌曲封面失败 {jacket}: {e}")
                 return ""
@@ -2027,7 +2113,6 @@ class MyPlugin(Star):
         while len(jackets) < 2:
             jackets.append("")
 
-        # 4 张图 2 并发，每张最多 2 个源 x 2 次尝试：预算 = 超时 * 4 * 2 轮 + 余量
         budget = self.download_timeout * 8 + 10
         tasks = [
             asyncio.ensure_future(_card("member_character")),
@@ -2039,7 +2124,6 @@ class MyPlugin(Star):
             return await asyncio.wait_for(asyncio.gather(*tasks), timeout=budget)
         except asyncio.TimeoutError:
             logger.warning(f"⚠️ 签到图片批量下载超时（{budget:.0f}s），保留已完成的图层")
-            # 预置图是毫秒级回来的，云端那几张超时时不能把它们一起丢掉
             results = []
             for t in tasks:
                 if t.done() and not t.cancelled() and t.exception() is None:
@@ -2053,7 +2137,7 @@ class MyPlugin(Star):
         if not jacket_asset:
             return ""
         key = f"jkt_{jacket_asset}_e200q60"
-        cached = self._read_encoded_cache(key)
+        cached = await asyncio.to_thread(self._read_encoded_cache, key)
         if cached:
             return cached
         try:
@@ -2062,7 +2146,9 @@ class MyPlugin(Star):
                 url, f"jkt_{jacket_asset}", fallback_urls=fallbacks,
                 local_names=self._jacket_local_names(jacket_asset),
                 target_subdir="jackets")
-            return self._image_to_base64(data, max_size=200, quality=60, fmt="WEBP", cache_key=key)
+            return await asyncio.to_thread(
+                self._image_to_base64, data, 200, 60, "WEBP", key
+            )
         except Exception as e:
             logger.warning(f"⚠️ 下载歌曲封面失败 {jacket_asset}: {e}")
             return ""
@@ -2232,8 +2318,7 @@ class MyPlugin(Star):
 
     def _ensure_data_file(self):
         if not self.data_file.exists():
-            with open(self.data_file, 'w', encoding='utf-8') as f:
-                json.dump({}, f)
+            self._atomic_write(self.data_file, "{}")
 
     def _load_custom_config(self):
         try:
@@ -2358,22 +2443,25 @@ class MyPlugin(Star):
         nickname = message_text[len("设置签到昵称"):].strip()
         if not nickname:
             yield event.plain_result("⚠️ 请提供昵称，用法：设置签到昵称 你的昵称")
+            event.stop_event()
             return
 
         user_id = event.get_sender_id()
         if not user_id:
             yield event.plain_result("⚠️ 无法获取用户ID，设置失败")
+            event.stop_event()
             return
 
         ctx_id = self._get_context_id(event)
         try:
-            if self.db.set_nickname(ctx_id, user_id, nickname):
+            if await asyncio.to_thread(self.db.set_nickname, ctx_id, user_id, nickname):
                 yield event.plain_result(f"✅ 签到昵称已设置为：{nickname}")
             else:
                 yield event.plain_result("⚠️ 设置失败，请稍后重试")
         except Exception as e:
             logger.error(f"❌ 设置签到昵称失败: {e}")
             yield event.plain_result("⚠️ 设置失败，请稍后重试")
+        event.stop_event()
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE | filter.EventMessageType.PRIVATE_MESSAGE)
     async def sync_masterdata_handler(self, event: AstrMessageEvent):
@@ -2388,8 +2476,6 @@ class MyPlugin(Star):
             if ok:
                 yield event.plain_result(f"✅ 同步完成：{len(self.songs)} 首歌曲，{len(self.cards)} 张卡面")
             elif self._sync_state.get('running'):
-                # 有一次同步卡在 urlopen 里时，running 会一直为 True，之后所有手动
-                # 同步都立刻返回 False。不说明原因的话用户只会看到莫名的"同步失败"。
                 yield event.plain_result("⚠️ 已有同步任务正在进行，请稍后再试")
             else:
                 yield event.plain_result(
@@ -2398,10 +2484,10 @@ class MyPlugin(Star):
         except Exception as e:
             logger.error(f"❌ 手动同步失败: {e}")
             yield event.plain_result(f"⚠️ 同步失败: {e}")
+        event.stop_event()
 
     async def _run_sync_in_thread(self, force: bool = False) -> bool:
         """在线程池中执行同步，避免阻塞事件循环"""
-        import asyncio
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._sync_masterdata, force)
 
@@ -2424,11 +2510,11 @@ class MyPlugin(Star):
             now = time.time()
             last = self._test_signin_last.get(ctx_probe, 0)
             if now - last < TEST_SIGNIN_COOLDOWN:
+                event.stop_event()
                 return
             self._test_signin_last[ctx_probe] = now
             if isinstance(self._test_signin_last, OrderedDict):
                 self._test_signin_last.move_to_end(ctx_probe)
-            # 按 TTL 与硬上限裁剪，防止长跑无界增长
             if len(self._test_signin_last) > 256:
                 expired = [
                     k for k, v in self._test_signin_last.items()
@@ -2448,8 +2534,6 @@ class MyPlugin(Star):
             if specified_character_id is not None:
                 logger.info(f"🎯 用户指定角色: {char_query} -> characterId={specified_character_id}")
             else:
-                # 角色名解析不出来就静默忽略，不回复任何内容。
-                # 群聊里「签到xxx」这类非指令消息很常见，回一句报错只会刷屏。
                 logger.warning(f"⚠️ 未找到角色: {char_query}，静默忽略")
                 return
 
@@ -2463,7 +2547,7 @@ class MyPlugin(Star):
 
         custom_nickname = ""
         try:
-            custom_nickname = self.db.get_nickname(ctx_id, user_id)
+            custom_nickname = await asyncio.to_thread(self.db.get_nickname, ctx_id, user_id)
         except Exception as e:
             logger.warning(f"获取自定义昵称失败: {e}")
 
@@ -2484,12 +2568,12 @@ class MyPlugin(Star):
 
         if not is_test:
             try:
-                self.db.maybe_cleanup(self.history_keep_days)
+                await asyncio.to_thread(self.db.maybe_cleanup, self.history_keep_days)
             except Exception as e:
                 logger.warning(f"⚠️ 触发每日清理失败: {e}")
 
             try:
-                self.db.record_checkin(ctx_id, user_id, user_name)
+                await asyncio.to_thread(self.db.record_checkin, ctx_id, user_id, user_name)
             except Exception as e:
                 logger.error(f"❌ 数据库记录签到失败: {e}")
 
@@ -2498,8 +2582,9 @@ class MyPlugin(Star):
             logger.info(f"用户 {user_name}({user_id}) 在 {ctx_id} 测试签到（不记录，不使用持久化状态）")
 
         if not is_test:
+            user_stats = {}
             try:
-                user_stats = self.db.get_user_stats(ctx_id, user_id)
+                user_stats = await asyncio.to_thread(self.db.get_user_stats, ctx_id, user_id)
                 streak_days = user_stats.get('streak', 0)
             except Exception as e:
                 logger.warning(f"从数据库获取连续签到天数失败: {e}")
@@ -2513,7 +2598,7 @@ class MyPlugin(Star):
 
         existing_daily_state = None
         if not is_test:
-            existing_daily_state = self.db.get_daily_state(ctx_id, user_id)
+            existing_daily_state = await asyncio.to_thread(self.db.get_daily_state, ctx_id, user_id)
 
         fortune_data = None
         songs = None
@@ -2533,8 +2618,6 @@ class MyPlugin(Star):
                 {
                     "name": existing_daily_state.get('song1_name', ''),
                     "name_cn": existing_daily_state.get('song1_name_cn', ''),
-                    # 存档里的封面可能是早期下载失败时写进去的空串。空的一律重新拉，
-                    # 否则这个用户之后每次重复签到都一直是空封面。
                     "cover_base64": existing_daily_state.get('song1_cover_base64', ''),
                     "jacket": existing_daily_state.get('song1_jacket', ''),
                     "difficulty_type": existing_daily_state.get('song1_difficulty_type', ''),
@@ -2551,16 +2634,11 @@ class MyPlugin(Star):
                     "difficulty_label": existing_daily_state.get('song2_difficulty_label', '')
                 }
             ]
-            # 卡面（角色、立绘、背景）与贴纸每次重新抽：同一天重复签到也能换个角色看，
-            # 贴纸始终跟随新抽到的角色，宜/忌依旧不同。
-            # 指定了角色时服从指令（签到 <角色>），否则全库随机。
             card = self._select_random_card(specified_character_id)
             if card is None and specified_character_id is not None:
                 logger.warning(f"⚠️ 角色 {specified_character_id} 暂无可用卡面，随机选择")
                 card = self._select_random_card()
             if card is None:
-                # 重新抽失败时退回存档里的卡面，至少保证能出图。
-                # character_id 也要带上：贴纸是按角色抽的，缺了它三个贴纸位置全空。
                 saved_asset_id = existing_daily_state.get('card_asset_id', 0)
                 saved_char_id = next(
                     (c.get('character_id') for c in self.cards
@@ -2579,11 +2657,8 @@ class MyPlugin(Star):
             yi_text = self._get_yi_activity()
             ji_text = self._get_ji_activity()
 
-            # 先选歌和卡面（纯内存操作，不联网），再一次性并发拉全部图片
             try:
                 songs = select_song_with_difficulty(self.songs)
-                # 补齐逻辑可能塞进 None（数据集只剩 1 首甚至 0 首时）。
-                # 下面要按 songs[0]/songs[1] 解包封面，None 会直接崩，先滤掉。
                 songs = [s for s in songs if s]
                 if len(songs) < 2:
                     songs = songs + [songs[0] if songs else None] * (2 - len(songs))
@@ -2606,33 +2681,25 @@ class MyPlugin(Star):
         if card is None:
             logger.error("❌ 无法选择有效卡面，请检查数据同步状态")
             yield event.plain_result("⚠️ 签到失败：卡面数据加载异常，请联系管理员")
+            event.stop_event()
             return
 
-        # 立绘 / 背景 / 两首封面合成一批并发下载
+        # 立绘 / 背景 / 两首封面合成一批并发下载；旧存档已有内联 cover_base64 时直接复用
         if songs and len(songs) >= 2 and songs[0] and songs[1]:
-            # 存档里的封面为空（早期下载失败写进去的）时先补拉，别让用户一直看空封面
-            for s in songs[:2]:
-                if not s.get('cover_base64'):
-                    jk = s.get('jacket') or ''
-                    if jk:
-                        s['cover_base64'] = await self._get_song_cover(jk)
-            fetched_covers = [s.get('cover_base64', '') for s in songs[:2]]
-            char_b64, bg_b64, songs[0]['cover_base64'], songs[1]['cover_base64'] = \
-                await self.prefetch_signin_assets(
-                    card['asset_id'],
-                    [s.get('jacket', '') if s else '' for s in songs[:2]],
-                )
-            # prefetch 没拿到封面时，退回补拉到的结果，别被覆盖成空
-            for s, fetched in zip(songs[:2], fetched_covers):
-                if s and not s.get('cover_base64') and fetched:
-                    s['cover_base64'] = fetched
+            existing_covers = [s.get('cover_base64', '') or '' for s in songs[:2]]
+            jackets_to_fetch = [
+                '' if existing_covers[idx] else (songs[idx].get('jacket', '') or '')
+                for idx in range(2)
+            ]
+            char_b64, bg_b64, fetched_c0, fetched_c1 = await self.prefetch_signin_assets(
+                card['asset_id'],
+                jackets_to_fetch,
+            )
+            songs[0]['cover_base64'] = existing_covers[0] or fetched_c0
+            songs[1]['cover_base64'] = existing_covers[1] or fetched_c1
         else:
-            # 数据集只剩一首甚至没有歌时走这里，只出卡面，不出歌曲区块
             char_b64, bg_b64 = await self._get_card_images(card['asset_id'])
 
-        # 角色贴纸：成功图标 / 宜 / 忌，从该角色自己的贴纸里抽，宜忌保证不同。
-        # 卡面每次重新抽，贴纸也跟着新角色抽，不会出现"别的角色的贴纸"。
-        # 必须在这里取，下面写存档和渲染都要用。
         st_ok, st_yi, st_ji = self._pick_stickers(card.get('character_id'))
 
         if not is_test and not existing_daily_state:
@@ -2651,27 +2718,30 @@ class MyPlugin(Star):
                 'sticker_ji': st_ji,
             }
             if songs and len(songs) > 0:
+                s1_jacket = songs[0].get('jacket', '') or ''
                 state_data.update({
                     'song1_name': songs[0].get('name', ''),
                     'song1_name_cn': songs[0].get('name_cn', ''),
-                    'song1_jacket': songs[0].get('jacket', ''),
-                    'song1_cover_base64': songs[0].get('cover_base64', ''),
+                    'song1_jacket': s1_jacket,
+                    # 有 song1_jacket 时只存轻量引用，避免大体积封面 base64 写入 SQLite
+                    'song1_cover_base64': '' if s1_jacket else songs[0].get('cover_base64', ''),
                     'song1_difficulty_type': songs[0].get('difficulty_type', ''),
                     'song1_difficulty_level': songs[0].get('difficulty_level', 0),
                     'song1_difficulty_label': songs[0].get('difficulty_label', ''),
                 })
             if songs and len(songs) > 1:
+                s2_jacket = songs[1].get('jacket', '') or ''
                 state_data.update({
                     'song2_name': songs[1].get('name', ''),
                     'song2_name_cn': songs[1].get('name_cn', ''),
-                    'song2_jacket': songs[1].get('jacket', ''),
-                    'song2_cover_base64': songs[1].get('cover_base64', ''),
+                    'song2_jacket': s2_jacket,
+                    'song2_cover_base64': '' if s2_jacket else songs[1].get('cover_base64', ''),
                     'song2_difficulty_type': songs[1].get('difficulty_type', ''),
                     'song2_difficulty_level': songs[1].get('difficulty_level', 0),
                     'song2_difficulty_label': songs[1].get('difficulty_label', ''),
                 })
             try:
-                self.db.save_daily_state(ctx_id, user_id, user_name, state_data)
+                await asyncio.to_thread(self.db.save_daily_state, ctx_id, user_id, user_name, state_data)
             except Exception as e:
                 logger.error(f"❌ 保存每日签到状态失败: {e}")
 
@@ -2693,9 +2763,10 @@ class MyPlugin(Star):
         rarity_class = {'SR': 'sr', 'SSR': 'ssr', 'BD': 'bd'}.get(card.get('rarity_name', ''), 'sr')
 
         try:
+            base64_font = await self._get_base64_font_async()
             render_data = {
                 "name": user_name or "用户",
-                "base64_font": getattr(self, 'base64_font', ''),
+                "base64_font": base64_font,
                 "b64bg": bg_b64,
                 "b64char": char_b64,
                 "b64ok": st_ok or self.decorations.get('ok', ''),
@@ -2729,7 +2800,7 @@ class MyPlugin(Star):
 
             url = await self.html_render(TMPL, render_data, options=options)
 
-            url = self._recompress_image_url(url, target_kb=100)
+            url = await asyncio.to_thread(self._recompress_image_url, url, 100)
 
             yield event.image_result(url)
 
@@ -2748,6 +2819,7 @@ class MyPlugin(Star):
                     songs, streak_days, signed_dates, card
                 )
             )
+        event.stop_event()
 
     def _build_text_signin(self, user_name, fortune_data, yi_text, ji_text,
                            songs, streak_days, signed_dates, card):
@@ -2810,37 +2882,47 @@ class MyPlugin(Star):
                 logger.info(f"📦 图片 {original_kb:.1f}KB <= 目标 {target_kb}KB，无需二次压缩")
                 return url
 
-            img = Image.open(io.BytesIO(img_bytes))
-            if img.mode in ("RGBA", "LA", "P"):
-                img = img.convert("RGB")
+            with Image.open(io.BytesIO(img_bytes)) as raw_img:
+                converted = None
+                img = raw_img
+                try:
+                    if img.mode in ("RGBA", "LA", "P"):
+                        converted = img.convert("RGB")
+                        img = converted
 
-            lo, hi = 10, 85
-            result_bytes = img_bytes
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=mid, optimize=True)
-                size_kb = buf.tell() / 1024
-                if size_kb <= target_kb:
-                    result_bytes = buf.getvalue()
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
+                    lo, hi = 10, 85
+                    result_bytes = img_bytes
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        buf = io.BytesIO()
+                        img.save(buf, format="JPEG", quality=mid, optimize=True)
+                        size_kb = buf.tell() / 1024
+                        if size_kb <= target_kb:
+                            result_bytes = buf.getvalue()
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
 
-            final_kb = len(result_bytes) / 1024
-            if final_kb > target_kb:
-                scale = 0.9
-                for _ in range(5):
-                    w, h = img.size
-                    new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
-                    resized = img.resize((new_w, new_h), Image.LANCZOS)
-                    buf = io.BytesIO()
-                    resized.save(buf, format="JPEG", quality=30, optimize=True)
-                    result_bytes = buf.getvalue()
                     final_kb = len(result_bytes) / 1024
-                    if final_kb <= target_kb:
-                        break
-                    scale *= 0.9
+                    if final_kb > target_kb:
+                        scale = 0.9
+                        for _ in range(5):
+                            w, h = img.size
+                            new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
+                            with img.resize((new_w, new_h), Image.LANCZOS) as resized:
+                                buf = io.BytesIO()
+                                resized.save(buf, format="JPEG", quality=30, optimize=True)
+                            result_bytes = buf.getvalue()
+                            final_kb = len(result_bytes) / 1024
+                            if final_kb <= target_kb:
+                                break
+                            scale *= 0.9
+                finally:
+                    if converted is not None:
+                        try:
+                            converted.close()
+                        except Exception:
+                            pass
 
             final_kb = len(result_bytes) / 1024
             logger.info(f"📦 二次压缩: {original_kb:.1f}KB -> {final_kb:.1f}KB (目标 {target_kb}KB)")
@@ -2892,6 +2974,7 @@ class SigninDatabase:
         self._lock = threading.Lock()
         self._conn_lock = threading.Lock()
         self._connections: set[sqlite3.Connection] = set()
+        self._last_cleanup_date: str = ""
         self._init_database()
         logger.info(f"✅ SQLite 数据库初始化完成: {db_path.name}")
 
@@ -2908,11 +2991,12 @@ class SigninDatabase:
             timeout=10
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA cache_size=-2048")
         conn.execute("PRAGMA mmap_size=0")
+        conn.execute("PRAGMA temp_store=FILE")
+        conn.execute("PRAGMA journal_size_limit=67108864")
         with self._conn_lock:
             self._connections.add(conn)
         self._local.conn = conn
@@ -2920,6 +3004,7 @@ class SigninDatabase:
 
     def _init_database(self):
         with self._get_conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2983,11 +3068,14 @@ class SigninDatabase:
                 CREATE INDEX IF NOT EXISTS idx_checkin_date
                     ON checkin_history(checkin_date);
 
-                CREATE INDEX IF NOT EXISTS idx_user_ctx
-                    ON users(ctx_id, user_id);
+                CREATE INDEX IF NOT EXISTS idx_checkin_history_user_date
+                    ON checkin_history(user_ref, checkin_date);
 
-                CREATE INDEX IF NOT EXISTS idx_daily_state_date
-                    ON daily_signin_state(user_ref, signin_date);
+                CREATE INDEX IF NOT EXISTS idx_daily_state_signin_date
+                    ON daily_signin_state(signin_date);
+
+                DROP INDEX IF EXISTS idx_user_ctx;
+                DROP INDEX IF EXISTS idx_daily_state_date;
 
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
@@ -3018,26 +3106,26 @@ class SigninDatabase:
             conn.commit()
 
     def migrate_from_json(self, json_data: dict):
-        """把旧版 JSON 签到数据导入数据库。
-
-        迁移后需要重算累计次数与连续天数，否则 users 表里的计数器停留在 0。
-        """
-        for ctx_id, users in json_data.items():
-            for user_id, user_data in users.items():
-                if not isinstance(user_data, dict):
+        """把旧版 JSON 签到数据导入数据库（批量事务提交）。"""
+        batch_size = 200
+        pending = 0
+        with self._get_conn() as conn:
+            for ctx_id, users in json_data.items():
+                if not isinstance(users, dict):
                     continue
+                for user_id, user_data in users.items():
+                    if not isinstance(user_data, dict):
+                        continue
 
-                username = user_data.get('username', 'Unknown')
-                last_checkin = user_data.get('last_checkin')
-                history = user_data.get('checkin_history', [])
+                    username = user_data.get('username', 'Unknown')
+                    last_checkin = user_data.get('last_checkin')
+                    history = user_data.get('checkin_history', [])
 
-                try:
-                    with self._get_conn() as conn:
+                    try:
                         conn.execute(
                             "INSERT OR IGNORE INTO users (ctx_id, user_id, username, last_checkin) VALUES (?, ?, ?, ?)",
                             (ctx_id, user_id, username, last_checkin)
                         )
-                        # INSERT OR IGNORE 命中已存在行时 lastrowid 不可靠，改按 (ctx_id, user_id) 查主键
                         row = conn.execute(
                             "SELECT id FROM users WHERE ctx_id = ? AND user_id = ?",
                             (ctx_id, user_id)
@@ -3047,13 +3135,11 @@ class SigninDatabase:
                         user_ref = row['id']
 
                         if history and isinstance(history, list):
-                            for date_str in history:
-                                conn.execute(
-                                    "INSERT OR IGNORE INTO checkin_history (user_ref, checkin_date) VALUES (?, ?)",
-                                    (user_ref, date_str)
-                                )
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO checkin_history (user_ref, checkin_date) VALUES (?, ?)",
+                                [(user_ref, date_str) for date_str in history]
+                            )
 
-                        # 用迁移进来的历史重算计数器，保证统计与历史一致
                         total = conn.execute(
                             "SELECT COUNT(*) FROM checkin_history WHERE user_ref = ?",
                             (user_ref,)
@@ -3068,9 +3154,14 @@ class SigninDatabase:
                         """, (total, self._calculate_streak(user_ref),
                               self._calculate_max_streak(user_ref), user_ref))
 
-                        conn.commit()
-                except Exception as e:
-                    logger.warning(f"迁移数据失败: {user_id} - {e}")
+                        pending += 1
+                        if pending >= batch_size:
+                            conn.commit()
+                            pending = 0
+                    except Exception as e:
+                        logger.warning(f"迁移数据失败: {user_id} - {e}")
+            if pending > 0:
+                conn.commit()
 
     def get_or_create_user(self, ctx_id: str, user_id: str, username: str = "") -> dict:
         with self._get_conn() as conn:
@@ -3361,37 +3452,46 @@ class SigninDatabase:
 
     def _vacuum_if_needed(self, min_free_pages: int = 256):
         """在后台线程中执行：有空闲页时回收磁盘空间（256 页 ≈ 1MB）"""
+        vacuumed = False
         try:
             conn = self._get_conn()
             free_pages = conn.execute("PRAGMA freelist_count").fetchone()[0]
             if free_pages >= min_free_pages:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.execute("VACUUM")
+                vacuumed = True
                 logger.info(f"🧹 数据库空间回收完成（VACUUM 释放 {free_pages} 页）")
         except Exception as e:
             logger.warning(f"⚠️ 数据库空间回收失败: {e}")
         finally:
-            self.close_current_thread()
+            if vacuumed:
+                self.close_current_thread()
 
     def maybe_cleanup(self, keep_days: int = 365):
         """每天最多执行一次过期数据清理，删除后安全回收文件空间。
 
-        通过 meta 表记录上次清理日期，进程重启后不会重复执行当天的清理。
+        内存缓存 _last_cleanup_date + meta 表双层去重：同日重复调用零 SQLite/连接开销，
+        不再无条件拆毁线程池复用连接（所有连接均由 terminate() -> close() 统一释放）。
         """
         today = datetime.now().strftime("%Y-%m-%d")
-        try:
-            if self.get_meta('last_cleanup_date') == today:
+        if self._last_cleanup_date == today:
+            return
+        with self._lock:
+            if self._last_cleanup_date == today:
                 return
+            try:
+                if self.get_meta('last_cleanup_date') == today:
+                    self._last_cleanup_date = today
+                    return
 
-            deleted = self.cleanup_old_data(keep_days)
-            self.set_meta('last_cleanup_date', today)
-            if deleted > 0:
-                logger.info(f"🧹 数据库每日清理完成，删除 {deleted} 条过期记录")
-            self._vacuum_if_needed()
-        except Exception as e:
-            logger.warning(f"⚠️ 数据库每日清理失败: {e}")
-        finally:
-            self.close_current_thread()
+                deleted = self.cleanup_old_data(keep_days)
+                self.set_meta('last_cleanup_date', today)
+                self._last_cleanup_date = today
+                if deleted > 0:
+                    logger.info(f"🧹 数据库每日清理完成，删除 {deleted} 条过期记录")
+                self._vacuum_if_needed()
+            except Exception as e:
+                logger.warning(f"⚠️ 数据库每日清理失败: {e}")
 
     def close_current_thread(self):
         """只关闭当前线程持有的连接并从注册表移除。"""
