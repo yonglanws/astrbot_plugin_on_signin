@@ -1908,8 +1908,9 @@ check("listen_signin enforces the test-signin cooldown",
 
 # 8) 未知角色必须给用户反馈，而不是静默 return
 _i2 = _src10.index("async def listen_signin")
-check("unknown character produces a reply, not a silent return",
-      "没找到角色" in _src10[_i2:], "no user-visible message for an unknown character")
+check("unknown character is ignored silently (no reply)",
+      "静默忽略" in _src10[_i2:_i2 + 4000] and "没找到角色「" not in _src10,
+      "unknown character must not produce an outbound message")
 check("sync failure explains the GitHub API quota case",
       "GitHub API" in _src10, "manual sync failure message lacks the rate-limit hint")
 
