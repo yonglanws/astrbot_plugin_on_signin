@@ -27,6 +27,7 @@ T2I_URL = f"{T2I_BASE}/text2img/generate"
 OUT_DIR = PLUGIN_DIR / "out"
 
 FONT_PATH = PLUGIN_DIR / "MiSans-Medium.ttf"
+FONT_SUBSET = PLUGIN_DIR / "res" / "misans-subset.b64.txt"
 
 
 # Stub astrbot so main.py imports (we only need its pure helpers + TMPL)
@@ -166,10 +167,13 @@ def main():
                 print(f"   ⚠️ 封面下载失败 {p['jacket']}: {e}")
         covers.append(uri)
 
-    font_b64 = ""
-    if FONT_PATH.exists():
-        font_b64 = base64.b64encode(FONT_PATH.read_bytes()).decode("utf-8")
-        print(f"🔤 字体 {len(font_b64)//1024} KB (base64)")
+    font_src = ""
+    if FONT_SUBSET.exists():
+        font_src = "data:font/woff2;base64," + FONT_SUBSET.read_text(encoding="ascii").strip()
+        print(f"🔤 字体子集 {len(font_src)//1024} KB (WOFF2 base64)")
+    elif FONT_PATH.exists():
+        font_src = "data:font/ttf;base64," + base64.b64encode(FONT_PATH.read_bytes()).decode("utf-8")
+        print(f"🔤 字体 {len(font_src)//1024} KB (TTF base64)")
 
     # 角色贴纸：成功图标 / 宜 / 忌（宜忌必须不同）
     st_ok = st_yi = st_ji = ""
@@ -197,7 +201,7 @@ def main():
 
     render_data = {
         "name": "慵懒午睡",
-        "base64_font": font_b64,
+        "font_src": font_src,
         "b64bg": bg_uri,
         "b64char": char_uri,
         "b64ok": st_ok, "b64yi": st_yi, "b64ji": st_ji,

@@ -157,6 +157,15 @@ A: 复制持久化目录下的 `signin.db`。
 
 ## 开发
 
+字体使用 `res/misans-subset.b64.txt`（MiSans WOFF2 子集，base64 约 1.8 MB，覆盖 GB2312 全部汉字、JIS X 0208 全部日文、假名和模板/角色/歌曲文案；完整 TTF 保留为构建源和旧部署 fallback）。修改模板、`characters.json` 或内置数据后重新生成：
+
+```bash
+pip install fonttools brotli
+python tests/build_font.py
+# 可选：把同步后的 masterdata 也扫进去
+python tests/build_font.py --data-dir /AstrBot/data/plugin_data/astrbot_plugin_on_signin
+```
+
 ```bash
 python tests/test_plugin_logic.py    # 逻辑 + SQLite + 云端资产可达性测试
 python tests/render_sample.py        # 通过 t2i 服务渲染样例卡片

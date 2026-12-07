@@ -1226,18 +1226,24 @@ print()
 print("=" * 70)
 print("TEST 5c: 字体完整性 + 已编码缓存 + 批量并发下载")
 print("=" * 70)
-# 1) 字体必须是完整 ttf，不能子集化（子集会丢字形导致回退系统字体）
-check("full MiSans font shipped", (PLUGIN_DIR / "MiSans-Medium.ttf").exists())
-check("no subset font shipped (would drop glyphs)",
-      not (PLUGIN_DIR / "data" / "MiSans-Subset.woff2").exists())
+# 1) 字体优先使用内置 WOFF2 子集（GB2312 全部汉字 + JIS X 0208 全部日文 +
+#    模板/角色/歌曲文案；缺失的生僻字逐字回退系统字体）。完整 TTF 保留为
+#    构建源和旧部署 fallback。
+subset_path = PLUGIN_DIR / "res" / "misans-subset.b64.txt"
+check("MiSans WOFF2 subset shipped",
+      subset_path.exists() and subset_path.stat().st_size > 1_000_000)
+check("subset payload is WOFF2",
+      base64.b64decode(subset_path.read_text(encoding="ascii").strip())[:4] == b"wOF2")
+check("full MiSans font kept as fallback/source",
+      (PLUGIN_DIR / "MiSans-Medium.ttf").exists())
 inst_f = plugin_main.MyPlugin.__new__(plugin_main.MyPlugin)
 inst_f.plugin_dir = PLUGIN_DIR
 inst_f._load_font()
-check("font_format is truetype (full font)", inst_f.font_format == "truetype", inst_f.font_format)
-check("full font base64 loaded (>1MB)", len(inst_f.base64_font) > 1_000_000,
+check("font_format is woff2 (subset)", inst_f.font_format == "woff2", inst_f.font_format)
+check("subset base64 loaded (>1MB)", len(inst_f.base64_font) > 1_000_000,
       f"{len(inst_f.base64_font)//1024} KB")
-check("template uses static truetype font-face",
-      "format('truetype')" in src_main and "{{font_mime}}" not in src_main)
+check("template uses data-URI font_src",
+      "src: url({{font_src}})" in src_main and "format('truetype')" not in src_main)
 
 # 2) 已编码缓存：第二次不再走下载/编码
 tmp_ec = Path(tempfile.mkdtemp(prefix="on_signin_ec_"))

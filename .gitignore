@@ -226,3 +226,6 @@ masterdata/
 
 # 本地贴纸源文件（已转换为 data/stickers/ 下的 webp，无需入库）
 BDON/
+
+# 生成的字体子集二进制（res/misans-subset.b64.txt 才是入库的运行时载荷）
+res/misans-subset.woff2

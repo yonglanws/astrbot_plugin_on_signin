@@ -25,6 +25,7 @@ T2I_BASE = os.environ.get("ASTRBOT_T2I", "http://192.168.31.54:8999")
 T2I_URL = f"{T2I_BASE}/text2img/generate"
 OUT_DIR = PLUGIN_DIR / "out" / "random"
 FONT_PATH = PLUGIN_DIR / "MiSans-Medium.ttf"
+FONT_SUBSET = PLUGIN_DIR / "res" / "misans-subset.b64.txt"
 
 # ---- astrbot stub（只为 import main.py 的模板与常量）----
 import types
@@ -126,7 +127,7 @@ def pick_stickers(manifest, character_id):
     return uris[0], uris[0], uris[0], len(uris)
 
 
-async def render_one(idx, card, songs, font_b64, manifest, rng):
+async def render_one(idx, card, songs, font_src, manifest, rng):
     picks = rng.sample(songs, 2) if len(songs) >= 2 else songs * 2
     # 保证两首难度接近
     picks = plugin_main.select_song_with_difficulty(songs)[:2]
@@ -162,7 +163,7 @@ async def render_one(idx, card, songs, font_b64, manifest, rng):
 
     render_data = {
         "name": name,
-        "base64_font": font_b64,
+        "font_src": font_src,
         "b64bg": bg_uri, "b64char": char_uri,
         "b64ok": st_ok, "b64yi": st_yi, "b64ji": st_ji,
         "fortune_level": fl, "fortune_desc": fd, "fortune_color": fc,
@@ -211,7 +212,12 @@ async def main():
 
     data = json.loads((PLUGIN_DIR / "data" / "ournotes_data.json").read_text(encoding="utf-8"))
     songs, cards = data["songs"], data["cards"]
-    font_b64 = base64.b64encode(FONT_PATH.read_bytes()).decode() if FONT_PATH.exists() else ""
+    if FONT_SUBSET.exists():
+        font_src = "data:font/woff2;base64," + FONT_SUBSET.read_text(encoding="ascii").strip()
+    elif FONT_PATH.exists():
+        font_src = "data:font/ttf;base64," + base64.b64encode(FONT_PATH.read_bytes()).decode()
+    else:
+        font_src = ""
     manifest = {}
     mp = PLUGIN_DIR / "data" / "stickers.json"
     if mp.exists():
@@ -221,7 +227,7 @@ async def main():
     print(f"🎲 随机渲染 {n} 张（卡池 {len(cards)} 张 SR+/BD）")
     chosen = rng.sample(cards, min(n, len(cards)))
     for idx, card in enumerate(chosen, 1):
-        await render_one(idx, card, songs, font_b64, manifest, rng)
+        await render_one(idx, card, songs, font_src, manifest, rng)
     print(f"\n✅ 全部完成，输出目录: {OUT_DIR}")
 
 
