@@ -84,14 +84,14 @@ def card_urls(asset_id: int, kind: str):
     """主源 haneoka（扁平 png），备选 bdon.moe（嵌套 webp）"""
     return [
         f"https://haneoka.org/assets/intl/Assets/AddressableResources/MemberCard/{asset_id}/{kind}.png",
-        f"https://assets.bdon.moe/zh-Hans/MemberCard/{asset_id}/{kind}/{kind}.webp",
+        f"https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/MemberCard/{asset_id}/{kind}/{kind}.webp",
     ]
 
 
 def jacket_url(jacket: str):
     return [
         f"https://haneoka.org/assets/intl/Assets/AddressableResources/Image/Jacket/{jacket}.png",
-        f"https://assets.bdon.moe/zh-Hans/Image/Jacket/{jacket}/{jacket}.webp",
+        f"https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/Image/Jacket/{jacket}/{jacket}.webp",
     ]
 
 

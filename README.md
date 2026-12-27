@@ -81,7 +81,7 @@ git clone https://github.com/yonglanws/astrbot_plugin_on_signin.git
 PNG 头是完整的但数据不全）能骗过魔数检查，只有真正解码才会暴露，所以两道都要过。
 不合格的文件直接忽略并继续往下找，绝不把坏图渲染出来。
 
-云端部分会尝试 `haneoka.org`（主源）和 `assets.bdon.moe`（备选源）两个源，单源失败自动重试并切换，
+云端部分会尝试 `haneoka.org`（主源）和 `storage-next.bdon.moe/moenotes-assets/current/zh-Hans`（备选源）两个源，单源失败自动重试并切换，
 并对刚失败过的源做短时间冷却，避免每张图都先在坏源上耗掉超时。批量取图有整体时间上限，
 超时的那一刻已经拿到的图层会被保留，不会因为一张图卡住而丢掉其他图。
 
@@ -139,7 +139,7 @@ plugin_data/astrbot_plugin_on_signin/
 A: 先看持久化目录 `AstrBot/data/plugin_data/astrbot_plugin_on_signin/assets/` 下有没有对应的
 `cards/`、`jackets/` 文件——正常情况下首次运行就会全部自动下好，之后签到完全不联网。
 只有新增卡面还没补下载、或本地文件损坏时才会走云端，这时才需要网络能访问
-`haneoka.org`（主源）或 `assets.bdon.moe`（备选源）。单张图片下载失败只让对应图层留空，
+`haneoka.org`（主源）或 `storage-next.bdon.moe/moenotes-assets/current/zh-Hans`（备选源）。单张图片下载失败只让对应图层留空，
 签到本身照常完成；全部失败时降级为文字版签到。缓存里的坏图会在下次读取时被检测出来并重新下载。
 
 **Q: 某张卡面下载超时，机器人没反应了？**

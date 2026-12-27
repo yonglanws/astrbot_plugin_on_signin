@@ -142,10 +142,10 @@ def main():
     # 下载立绘与背景
     print("⬇️ 下载立绘 / 背景 ...")
     char_uri = to_data_uri(
-        fetch_bytes(f"https://assets.bdon.moe/zh-Hans/MemberCard/{card['asset_id']}/member_character/member_character.webp"),
+        fetch_bytes(f"https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/MemberCard/{card['asset_id']}/member_character/member_character.webp"),
         max_size=1440, quality=80)
     bg_uri = to_data_uri(
-        fetch_bytes(f"https://assets.bdon.moe/zh-Hans/MemberCard/{card['asset_id']}/member_background/member_background.webp"),
+        fetch_bytes(f"https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/MemberCard/{card['asset_id']}/member_background/member_background.webp"),
         max_size=1440, quality=80)
     print(f"   立绘 data-uri {len(char_uri)//1024} KB, 背景 data-uri {len(bg_uri)//1024} KB")
 
@@ -161,7 +161,7 @@ def main():
         if p.get("jacket"):
             try:
                 uri = to_data_uri(
-                    fetch_bytes(f"https://assets.bdon.moe/zh-Hans/Image/Jacket/{p['jacket']}/{p['jacket']}.webp"),
+                    fetch_bytes(f"https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/Image/Jacket/{p['jacket']}/{p['jacket']}.webp"),
                     max_size=200, quality=60)
             except Exception as e:
                 print(f"   ⚠️ 封面下载失败 {p['jacket']}: {e}")

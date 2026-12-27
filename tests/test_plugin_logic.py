@@ -735,7 +735,7 @@ def _mirror_urlopen(req, timeout=None):
     # 主源（haneoka.org）一律连接被重置；备选源（bdon.moe）正常返回
     if "haneoka.org" in url:
         raise OSError("Remote end closed connection without response")
-    if "assets.bdon.moe" in url:
+    if "storage-next.bdon.moe" in url:
         return _Ctx(png)
     raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
 
@@ -747,11 +747,11 @@ try:
     check("mirror fallback yields 立绘", ch.startswith("data:image/"), repr(ch)[:60])
     check("mirror fallback yields 背景", bg.startswith("data:image/"), repr(bg)[:60])
     tried_haneoka = any("haneoka.org" in u for u in _mirror_calls)
-    tried_bdon = any("assets.bdon.moe" in u for u in _mirror_calls)
+    tried_bdon = any("storage-next.bdon.moe" in u for u in _mirror_calls)
     check("primary source tried first", tried_haneoka, str(_mirror_calls[:4]))
     check("mirror used after primary failed", tried_bdon, str(_mirror_calls[:6]))
     check("mirror URLs are bdon webp paths",
-          all(u.endswith(".webp") for u in _mirror_calls if "assets.bdon.moe" in u))
+          all(u.endswith(".webp") for u in _mirror_calls if "storage-next.bdon.moe" in u))
 except Exception as e:
     check("mirror fallback works", False, repr(e)[:200])
 finally:
@@ -781,7 +781,7 @@ plugin_main.urllib.request.urlopen = _urlopen_404
 try:
     r = asyncio.run(inst8c._get_card_images(63))
     primary_calls = sum(1 for u in _404_calls if "haneoka.org" in u)
-    mirror_calls = sum(1 for u in _404_calls if "assets.bdon.moe" in u)
+    mirror_calls = sum(1 for u in _404_calls if "storage-next.bdon.moe" in u)
     # 每张图只请求主源一次、备选源一次：404 不原地重试，直接换源
     check("404 on primary does not retry the same source", primary_calls == 2, f"{primary_calls} calls")
     check("404 falls through to the mirror", mirror_calls == 2, f"{mirror_calls} calls")
@@ -930,7 +930,7 @@ inst8f._sync_state = {"last_sync": None, "running": False}
 inst8f.ASSET_HEADERS = {"User-Agent": "x"}
 
 _uh = "https://haneoka.org/x/member_character.png"
-_ub = "https://assets.bdon.moe/x/member_character/member_character.webp"
+_ub = "https://storage-next.bdon.moe/moenotes-assets/current/x/member_character/member_character.webp"
 
 
 def _hosts(inst):
@@ -941,7 +941,7 @@ def _hosts(inst):
 check("sources start in mirror order", _hosts(inst8f)[0].startswith("haneoka"), str(_hosts(inst8f)))
 inst8f._note_source_result(_uh, False)
 inst8f._note_source_result(_uh, False)
-check("failed source is deprioritized", _hosts(inst8f)[0].startswith("assets.bdon"), str(_hosts(inst8f)))
+check("failed source is deprioritized", _hosts(inst8f)[0].startswith("storage-next.bdon"), str(_hosts(inst8f)))
 inst8f._note_source_result(_uh, True)
 check("source recovers after a success", _hosts(inst8f)[0].startswith("haneoka"), str(_hosts(inst8f)))
 inst8f._note_source_result(_ub, False)
@@ -1011,7 +1011,7 @@ st = inst8h._source_state.get(plugin_main.MyPlugin._source_key(inst8h, _uh), {})
 check("connection reset marks the source unhealthy", st.get('fails', 0) >= 1, str(st))
 check("deprioritized after connection resets",
       [plugin_main.MyPlugin._source_key(inst8h, u) for u, _ in
-       inst8h._order_sources([(_uh, 2), (_ub, 2)])][0].startswith("assets.bdon"))
+       inst8h._order_sources([(_uh, 2), (_ub, 2)])][0].startswith("storage-next.bdon"))
 
 # --- 预置本地资源优先：服务器到 Cloudflare 频繁握手/读超时，本地有图就绝不联网 ---
 inst8i = plugin_main.MyPlugin.__new__(plugin_main.MyPlugin)
@@ -1435,11 +1435,11 @@ check("jacket URL pattern",
 prim_ch, fb_ch = plugin_main.MyPlugin._card_asset_urls(None, 29, "member_character")
 check("primary is haneoka (faster/more reliable)", prim_ch.startswith("https://haneoka.org"), prim_ch)
 check("mirror card URL is bdon webp",
-      fb_ch and fb_ch[0] == "https://assets.bdon.moe/zh-Hans/MemberCard/29/member_character/member_character.webp",
+      fb_ch and fb_ch[0] == "https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/MemberCard/29/member_character/member_character.webp",
       str(fb_ch))
 prim_jk, fb_jk = plugin_main.MyPlugin._jacket_urls(None, "jkt_001_100001")
 check("mirror jacket URL is bdon webp",
-      fb_jk and fb_jk[0] == "https://assets.bdon.moe/zh-Hans/Image/Jacket/jkt_001_100001/jkt_001_100001.webp",
+      fb_jk and fb_jk[0] == "https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/Image/Jacket/jkt_001_100001/jkt_001_100001.webp",
       str(fb_jk))
 
 print()
@@ -1511,7 +1511,7 @@ sample_ids = asset_ids[:6] + asset_ids[-6:]
 for aid in sample_ids:
     for kind in ("member_character", "member_background"):
         err = _probe(
-            f"https://assets.bdon.moe/zh-Hans/MemberCard/{aid}/{kind}/{kind}.webp", "webp")
+            f"https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/MemberCard/{aid}/{kind}/{kind}.webp", "webp")
         if err:
             mirror_bad.append((aid, kind, err))
         time.sleep(0.35)
@@ -1520,7 +1520,7 @@ check(f"mirror serves {len(sample_ids)*2} card assets", not mirror_bad, str(mirr
 mirror_jacket_bad = []
 for s in songs[:12]:
     j = s["jacket"]
-    err = _probe(f"https://assets.bdon.moe/zh-Hans/Image/Jacket/{j}/{j}.webp", "webp")
+    err = _probe(f"https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/Image/Jacket/{j}/{j}.webp", "webp")
     if err:
         mirror_jacket_bad.append((j, err))
     time.sleep(0.35)

@@ -35,7 +35,7 @@ SOURCES = [
     },
     {
         "name": "bdon",
-        "base": "https://assets.bdon.moe/zh-Hans",
+        "base": "https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans",
         "card": "/MemberCard/{id}/{kind}/{kind}.webp",
         "jacket": "/Image/Jacket/{name}/{name}.webp",
     },
